@@ -110,6 +110,8 @@ typedef enum { JOB_STATUS_FREE, JOB_STATUS_FILLED, JOB_STATUS_PROCESSED } job_st
  *      The actual size of the valid data produced in the output buffer.
  * @var zxc_stream_job_t::fail_code
  *      The error this job failed with, 0 otherwise. Set with @c status.
+ * @var zxc_stream_job_t::has_dict
+ *      Decompression: whether the job's frame is bound to the dictionary.
  * @var zxc_stream_job_t::block_index
  *      Frame position of the job's first block: seeds the block checksums.
  * @var zxc_stream_job_t::in_off
@@ -117,7 +119,7 @@ typedef enum { JOB_STATUS_FREE, JOB_STATUS_FILLED, JOB_STATUS_PROCESSED } job_st
  * @var zxc_stream_job_t::job_id
  *      A unique identifier for the job, often used for ordering or debugging.
  * @var zxc_stream_job_t::status
- *      The current state of this job (Free, Filled, or Processed).
+ *      The current state of this job (Free, Filled, or Processed), under @c lock.
  * @var zxc_stream_job_t::pad
  *      Padding bytes to ensure the structure size aligns with the cache line
  * size (@c ZXC_CACHE_LINE_SIZE), minimizing cache contention between threads
@@ -131,11 +133,12 @@ typedef struct {
     size_t out_cap;
     size_t result_sz;
     int fail_code;
+    int has_dict;
     uint64_t block_index;
     uint64_t in_off;
     int job_id;
-    ZXC_ATOMIC job_status_t status;  // Atomic for lock-free status updates
-    char pad[ZXC_CACHE_LINE_SIZE];   // Prevent False Sharing
+    job_status_t status;            // Under ctx->lock
+    char pad[ZXC_CACHE_LINE_SIZE];  // Prevent False Sharing
 } zxc_stream_job_t;
 
 /**
@@ -177,8 +180,8 @@ typedef struct {
  * @var zxc_stream_ctx_t::compression_mode
  *      Indicates the operation mode (e.g., compression or decompression).
  * @var zxc_stream_ctx_t::io_error
- *      Atomic flag telling every thread to stop. Set for any failure, not just
- *      I/O, because the wait loops poll it without holding the lock.
+ *      Flag telling every thread to stop, set for any failure. Under @c lock
+ *      while the threads run.
  * @var zxc_stream_ctx_t::fail_code
  *      The first failure's actual error code, kept so a corrupt archive is not
  *      reported as an I/O problem. Written under @c lock; the writer thread
@@ -245,7 +248,7 @@ typedef struct {
     pthread_cond_t cond_writer;
     int shutdown_workers;
     int compression_mode;
-    ZXC_ATOMIC int io_error;
+    int io_error;
     int workers_lost;
     int fail_code;
     int write_idx;
@@ -468,7 +471,7 @@ static int zxc_stream_decode_job(const zxc_stream_ctx_t* ctx, zxc_cctx_t* cctx,
     // One block of output plus the fast decoder's margin.
     const size_t room = ctx->chunk_size + ZXC_DECOMPRESS_TAIL_PAD;
     // Dictionary: decode behind the prefix so back-references resolve.
-    uint8_t* const scratch = dict_work ? dict_work + ctx->dict_size : NULL;
+    uint8_t* const scratch = cctx->dict_size ? dict_work + cctx->dict_size : NULL;
     uint64_t block_index = job->block_index;
     size_t ip = 0;
     size_t op = 0;
@@ -543,6 +546,7 @@ static void* zxc_stream_worker(void* arg) {
 
     // Per-worker dict buffer for assembling [dict | block_data]
     const size_t dsz = ctx->dict_size;
+    const int dict_huf_tree_ok = cctx.dict_huf_tree_ok;
     uint8_t* const dict_work = cctx.dict_buffer;
     if (dict_work) ZXC_MEMCPY(dict_work, ctx->dict, dsz);
 
@@ -569,6 +573,9 @@ static void* zxc_stream_worker(void* arg) {
                                 (int64_t)job->in_sz)) {
             res = ZXC_ERROR_IO;
         } else if (ctx->compression_mode == 0) {
+            // The prefix and table stay set up; only bound frames see them.
+            cctx.dict_size = job->has_dict ? dsz : 0;
+            cctx.dict_huf_tree_ok = job->has_dict ? dict_huf_tree_ok : 0;
             res = zxc_stream_decode_job(ctx, &cctx, job, in, dict_work);
         } else if (dict_work) {
             ZXC_MEMCPY(dict_work + dsz, in, job->in_sz);
@@ -878,8 +885,8 @@ static int zxc_stream_engine_close(zxc_stream_engine_t* e, FILE* f_in) {
     return fseeko(f_in, (long long)e->ctx.in_pos, SEEK_SET) == 0 ? ZXC_OK : ZXC_ERROR_IO;
 }
 
-/** @brief Waits until the writer has written every job queued so far. */
-static void zxc_stream_engine_drain(zxc_stream_engine_t* e) {
+/** @brief Waits until the writer has written every job queued so far; returns @c io_error. */
+static int zxc_stream_engine_drain(zxc_stream_engine_t* e) {
     zxc_stream_ctx_t* const ctx = &e->ctx;
     // The writer frees jobs in order: the last one queued is free last.
     const zxc_stream_job_t* const last =
@@ -887,7 +894,9 @@ static void zxc_stream_engine_drain(zxc_stream_engine_t* e) {
     pthread_mutex_lock(&ctx->lock);
     while (last->status != JOB_STATUS_FREE && !ctx->io_error)
         pthread_cond_wait(&ctx->cond_reader, &ctx->lock);
+    const int failed = ctx->io_error;
     pthread_mutex_unlock(&ctx->lock);
+    return failed;
 }
 
 /**
@@ -1014,20 +1023,23 @@ static size_t zxc_stream_read_chunk(zxc_stream_ctx_t* ctx, FILE* f_in, zxc_strea
 /**
  * @brief Reads the input and feeds the ring until the stream ends.
  *
- * Fills the ring from slot @p read_idx on; returns the slot after the last job.
+ * Fills the ring from slot @p read_idx on, each job tagged with @p has_dict;
+ * returns the slot after the last job.
  */
-static int zxc_stream_read_loop(zxc_stream_ctx_t* ctx, FILE* f_in, int read_idx) {
+static int zxc_stream_read_loop(zxc_stream_ctx_t* ctx, FILE* f_in, int read_idx,
+                                const int has_dict) {
     int read_eof = 0;
     uint64_t block_index = 0;
 
-    while (!read_eof && !ctx->io_error) {
+    while (!read_eof) {
         zxc_stream_job_t* const job = &ctx->jobs[read_idx];
         pthread_mutex_lock(&ctx->lock);
         while (job->status != JOB_STATUS_FREE && !ctx->io_error)
             pthread_cond_wait(&ctx->cond_reader, &ctx->lock);
+        const int failed = ctx->io_error;
         pthread_mutex_unlock(&ctx->lock);
 
-        if (UNLIKELY(ctx->io_error)) break;
+        if (UNLIKELY(failed)) break;
 
         int n_blocks = 1;
         const size_t read_sz = ctx->compression_mode
@@ -1036,6 +1048,7 @@ static int zxc_stream_read_loop(zxc_stream_ctx_t* ctx, FILE* f_in, int read_idx)
         if (UNLIKELY(read_eof && read_sz == 0)) break;
 
         job->in_sz = read_sz;
+        job->has_dict = has_dict;
         job->block_index = block_index;
         block_index += (uint64_t)n_blocks;
         pthread_mutex_lock(&ctx->lock);
@@ -1107,6 +1120,8 @@ static void zxc_stream_finish_decompress(zxc_stream_ctx_t* ctx, const uint64_t f
                                          FILE* f_in) {
     // After the EOF block: the SEK block when the header announced one, then the
     // footer, whose length follows from the bytes read and the bytes produced.
+    int failed = 0;
+    int code = 0;  // 0: an I/O error
 
     if (ctx->file_has_seek) {
         uint8_t sek[ZXC_BLOCK_HEADER_SIZE];
@@ -1118,8 +1133,8 @@ static void zxc_stream_finish_decompress(zxc_stream_ctx_t* ctx, const uint64_t f
                                    : zxc_check_seek_header(sek, (size_t)got, frame_out,
                                                            ctx->chunk_size, &remaining);
         if (UNLIKELY(src_rc != ZXC_OK)) {
-            if (src_rc == ZXC_ERROR_CORRUPT_DATA && !ctx->fail_code) ctx->fail_code = src_rc;
-            ctx->io_error = 1;
+            failed = 1;
+            if (src_rc == ZXC_ERROR_CORRUPT_DATA) code = src_rc;
         }
         sek_bytes = remaining;
         // Skip the SEK payload; positioned, a cut table shows at the footer read.
@@ -1128,9 +1143,9 @@ static void zxc_stream_finish_decompress(zxc_stream_ctx_t* ctx, const uint64_t f
             remaining = 0;
         }
         uint8_t discard[512];  // scratch, any size
-        while (remaining > 0 && !ctx->io_error) {
+        while (remaining > 0 && !failed) {
             const size_t chunk = remaining < sizeof(discard) ? (size_t)remaining : sizeof(discard);
-            if (UNLIKELY(fread(discard, 1, chunk, f_in) != chunk)) ctx->io_error = 1;
+            if (UNLIKELY(fread(discard, 1, chunk, f_in) != chunk)) failed = 1;
             remaining -= chunk;
         }
         ctx->frame_in += ZXC_BLOCK_HEADER_SIZE + sek_bytes;
@@ -1138,22 +1153,23 @@ static void zxc_stream_finish_decompress(zxc_stream_ctx_t* ctx, const uint64_t f
     const zxc_footer_layout_t fl =
         zxc_footer_layout(ctx->frame_in, frame_out, ctx->file_has_checksum);
     uint64_t stored_digest = 0;
-    if (!ctx->io_error) {
+    if (!failed) {
         uint8_t footer[ZXC_FOOTER_MAX_SIZE_WITH_DIGEST];
         const int64_t got = zxc_stream_in_read(ctx, f_in, footer, fl.len);
         const int frc =
             got < 0 ? ZXC_ERROR_IO
                     : zxc_check_file_footer(footer, (size_t)got, &fl, frame_out, &stored_digest);
         if (UNLIKELY(frc != ZXC_OK)) {
-            if (frc == ZXC_ERROR_CORRUPT_DATA && !ctx->fail_code) ctx->fail_code = frc;
-            ctx->io_error = 1;
+            failed = 1;
+            if (frc == ZXC_ERROR_CORRUPT_DATA) code = frc;
         }
     }
-    if (!ctx->io_error && ctx->file_has_checksum && ctx->checksum_enabled &&
+    if (!failed && ctx->file_has_checksum && ctx->checksum_enabled &&
         UNLIKELY(stored_digest != ctx->digest)) {
-        if (!ctx->fail_code) ctx->fail_code = ZXC_ERROR_BAD_CHECKSUM;
-        ctx->io_error = 1;
+        failed = 1;
+        code = ZXC_ERROR_BAD_CHECKSUM;
     }
+    if (UNLIKELY(failed)) zxc_stream_reader_fail(ctx, code);
     // Whatever follows is the next frame's, or an error: see zxc_stream_decompress().
 }
 
@@ -1188,11 +1204,12 @@ static int zxc_stream_read_exact(zxc_stream_ctx_t* ctx, FILE* f, void* dst, cons
  * @param[out] chunk        The frame's block size.
  * @param[out] has_checksum Whether the frame carries checksums.
  * @param[out] has_seek     Whether it ends with a seek table.
+ * @param[out] frame_dict   Whether the frame is bound to the dictionary.
  * @return @ref ZXC_OK, or a negative @ref zxc_error_t.
  */
 static int zxc_stream_read_frame_header(zxc_stream_ctx_t* ctx, FILE* f_in, const uint8_t* magic,
                                         const int has_dict, const uint32_t dict_id, size_t* chunk,
-                                        int* has_checksum, int* has_seek) {
+                                        int* has_checksum, int* has_seek, int* frame_dict) {
     uint8_t h[ZXC_FILE_HEADER_SIZE];
     int header_has_dict = 0;
     uint32_t header_dict_id = 0;
@@ -1205,6 +1222,7 @@ static int zxc_stream_read_frame_header(zxc_stream_ctx_t* ctx, FILE* f_in, const
     const int hrc = zxc_read_file_header(h, ZXC_FILE_HEADER_SIZE, chunk, has_checksum,
                                          &header_has_dict, &header_dict_id, has_seek);
     if (UNLIKELY(hrc != ZXC_OK)) return hrc;
+    *frame_dict = header_has_dict;
     if (header_has_dict) {
 #ifdef ZXC_NO_DICT
         return ZXC_ERROR_DICT_UNSUPPORTED;
@@ -1220,7 +1238,8 @@ static int zxc_stream_read_frame_header(zxc_stream_ctx_t* ctx, FILE* f_in, const
  *
  * @return Bytes the frame produced, or a negative @ref zxc_error_t.
  */
-static int64_t zxc_stream_decode_frame(zxc_stream_engine_t* e, FILE* f_in, const int has_seek) {
+static int64_t zxc_stream_decode_frame(zxc_stream_engine_t* e, FILE* f_in, const int has_seek,
+                                       const int has_dict) {
     zxc_stream_ctx_t* const ctx = &e->ctx;
     const int64_t base = e->w.total_bytes;
     ctx->file_has_seek = has_seek;
@@ -1228,18 +1247,16 @@ static int64_t zxc_stream_decode_frame(zxc_stream_engine_t* e, FILE* f_in, const
     ctx->digest = 0;
     ctx->ahead_len = -1;
 
-    e->read_idx = zxc_stream_read_loop(ctx, f_in, e->read_idx);
-    zxc_stream_engine_drain(e);
-    if (!ctx->io_error)
+    e->read_idx = zxc_stream_read_loop(ctx, f_in, e->read_idx, has_dict);
+    if (!zxc_stream_engine_drain(e))
         zxc_stream_finish_decompress(ctx, (uint64_t)(e->w.total_bytes - base), f_in);
 
     // fail_code holds the cause, else a read/write failed; a worker may still set it.
-    if (UNLIKELY(ctx->io_error)) {
-        pthread_mutex_lock(&ctx->lock);
-        const int code = ctx->fail_code;
-        pthread_mutex_unlock(&ctx->lock);
-        return code ? code : ZXC_ERROR_IO;
-    }
+    pthread_mutex_lock(&ctx->lock);
+    const int failed = ctx->io_error;
+    const int code = ctx->fail_code;
+    pthread_mutex_unlock(&ctx->lock);
+    if (UNLIKELY(failed)) return code ? code : ZXC_ERROR_IO;
     return e->w.total_bytes - base;
 }
 
@@ -1324,11 +1341,11 @@ int64_t zxc_stream_compress(FILE* f_in, FILE* f_out, const zxc_cctx* cfg) {
                               dict && dict_size > 0, zxc_dict_compute_id(dict, dict_size, dict_huf),
                               seekable);
         if (UNLIKELY(fwrite(h, 1, ZXC_FILE_HEADER_SIZE, f_out) != ZXC_FILE_HEADER_SIZE))
-            ctx->io_error = 1;
+            zxc_stream_reader_fail(ctx, 0);
     }
     e.w.total_bytes = ZXC_FILE_HEADER_SIZE;
 
-    e.read_idx = zxc_stream_read_loop(ctx, f_in, 0);
+    e.read_idx = zxc_stream_read_loop(ctx, f_in, 0, dict_size > 0);
     zxc_stream_engine_stop(&e, 1);
 
     if (!ctx->io_error && e.w.total_bytes >= 0) zxc_stream_finish_compress(ctx, &e.w, f_out);
@@ -1348,7 +1365,8 @@ int64_t zxc_stream_compress(FILE* f_in, FILE* f_out, const zxc_cctx* cfg) {
  * Public API; see @c zxc_stream.h. Before each frame, 4 bytes: the end of the
  * input, a magic word or an error. Block size and level come from each frame
  * header, not from @p opts. Consecutive frames with the same block size and
- * checksum flag share one engine.
+ * checksum flag share one engine; each job says whether its frame is bound to
+ * the dictionary.
  */
 int64_t zxc_stream_decompress(FILE* f_in, FILE* f_out, const zxc_dctx* cfg) {
     if (UNLIKELY(!f_in)) return ZXC_ERROR_NULL_INPUT;
@@ -1381,8 +1399,9 @@ int64_t zxc_stream_decompress(FILE* f_in, FILE* f_out, const zxc_dctx* cfg) {
         size_t chunk = 0;
         int has_checksum = 0;
         int has_seek = 0;
+        int frame_dict = 0;
         rc = zxc_stream_read_frame_header(running ? &e.ctx : NULL, f_in, magic, dict_size > 0,
-                                          dict_id, &chunk, &has_checksum, &has_seek);
+                                          dict_id, &chunk, &has_checksum, &has_seek, &frame_dict);
         if (UNLIKELY(rc != ZXC_OK)) break;
 
         // The workers are set up for one block size and checksum flag.
@@ -1408,7 +1427,8 @@ int64_t zxc_stream_decompress(FILE* f_in, FILE* f_out, const zxc_dctx* cfg) {
             running = 1;
         }
 
-        const int64_t r = zxc_stream_decode_frame(&e, f_in, has_seek);
+        // A frame without the flag never sees the dictionary nor its literal table.
+        const int64_t r = zxc_stream_decode_frame(&e, f_in, has_seek, frame_dict);
         if (UNLIKELY(r < 0)) {
             rc = (int)r;
             break;
