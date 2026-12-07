@@ -1053,6 +1053,7 @@ typedef struct {
     int checksum_enabled;
     int seekable;
     int favor_decode_speed; /* growth budget in percent, 0 = off */
+    int favor_encode_speed; /* 1 = on */
     const void* dict;
     size_t dict_size;
     const void* dict_huf;
@@ -1324,13 +1325,27 @@ typedef struct {
 
 /** @brief Row parse at @p level, 4 or 5. Level 4 searches at more positions than
  *         its chain parse and challenges its shortest matches only: each one
- *         left in place is a sequence more to decode. */
-static ZXC_ALWAYS_INLINE zxc_row_params_t zxc_get_row_params(const int level) {
-    return (level <= ZXC_LEVEL_BALANCED)
-               ? (zxc_row_params_t){ZXC_LZ_ROW_LOG_L4, ZXC_LZ_ROW_BITS_L4, 6, 28, 7, 0, 32,
-                                    16U << 10}
-               : (zxc_row_params_t){ZXC_LZ_ROW_LOG_L5, ZXC_LZ_ROW_BITS_L5, 8, 23, 0, 128, 256,
-                                    ZXC_LZ_WINDOW_SIZE};
+ *         left in place is a sequence more to decode. With @p fast
+ *         (ZXC_C_FAVOR_ENCODE_SPEED), level 4 drops that challenge and level 5
+ *         takes the rows of level 4. */
+static ZXC_ALWAYS_INLINE zxc_row_params_t zxc_get_row_params(const int level, const int fast) {
+    if (level <= ZXC_LEVEL_BALANCED)
+        return (zxc_row_params_t){.row_log = ZXC_LZ_ROW_LOG_L4,
+                                  .row_bits = ZXC_LZ_ROW_BITS_L4,
+                                  .step_shift = 6,
+                                  .split_max = 28,
+                                  .lazy_next_len = (uint8_t)(fast ? 0 : 7),
+                                  .lazy_end_len = 0,
+                                  .sufficient_len = 32,
+                                  .min_block = 16U << 10};
+    return (zxc_row_params_t){.row_log = (uint8_t)(fast ? ZXC_LZ_ROW_LOG_L4 : ZXC_LZ_ROW_LOG_L5),
+                              .row_bits = (uint8_t)(fast ? ZXC_LZ_ROW_BITS_L4 : ZXC_LZ_ROW_BITS_L5),
+                              .step_shift = 8,
+                              .split_max = 23,
+                              .lazy_next_len = 0,
+                              .lazy_end_len = 128,
+                              .sufficient_len = 256,
+                              .min_block = ZXC_LZ_WINDOW_SIZE};
 }
 
 /**
@@ -1761,6 +1776,16 @@ static ZXC_ALWAYS_INLINE int zxc_ctz64(const uint64_t x) {
 #endif
 }
 
+/** @brief @p x rotated right by @p r bits, @p r in [0, 32). */
+static ZXC_ALWAYS_INLINE uint32_t zxc_rotr32(const uint32_t x, const uint32_t r) {
+    return (x >> r) | (x << ((32 - r) & 31));
+}
+
+/** @brief @p x rotated right by @p r bits, @p r in [0, 64). */
+static ZXC_ALWAYS_INLINE uint64_t zxc_rotr64(const uint64_t x, const uint32_t r) {
+    return (x >> r) | (x << ((64 - r) & 63));
+}
+
 /** @brief Blocks in @p total_decomp bytes of @p block_size: the seek table's entry
  *  count, which the SEK header's field (table size modulo 2^32) cannot give. */
 static ZXC_ALWAYS_INLINE uint64_t zxc_seek_block_count(const uint64_t total_decomp,
@@ -2051,6 +2076,16 @@ int zxc_huf_decode_section_dict(const uint8_t* RESTRICT payload, size_t payload_
 // ---------------------------------------------------------------------------
 
 /**
+ * @brief What a parse leaves in `hash_table` and `chain_table`: the next block
+ *        clears what it would misread, see zxc_lz_open_block().
+ */
+typedef enum {
+    ZXC_LZ_TABLES_CHAIN = 0, /**< Epoch-marked heads and chain links; also the initial state. */
+    ZXC_LZ_TABLES_DUAL,      /**< The same heads, and the long-hash table in `chain_table`. */
+    ZXC_LZ_TABLES_ROW        /**< Tags over `hash_table`, row positions in `chain_table`. */
+} zxc_lz_tables_t;
+
+/**
  * @struct zxc_cctx_t
  * @brief Compression / decompression context.
  *
@@ -2065,16 +2100,18 @@ int zxc_huf_decode_section_dict(const uint8_t* RESTRICT payload, size_t payload_
  * - @c epoch: drives "lazy hash table invalidation". Instead of memset-ing
  *   the hash table for every block, we store `(epoch << offset_bits) | offset`; an
  *   entry whose stored epoch differs from `ctx->epoch` is treated as empty.
+ * - @c lz_tables: the levels 3 to 5 keep other structures in the two tables on
+ *   some blocks; it names what the last block left there.
  */
 typedef struct {
     // Hot zone: random access / high frequency.
     // Kept at the start to ensure they reside in the first cache line (64 bytes).
-    uint32_t* hash_table;  /**< Hash table for LZ77 match positions (epoch|pos). */
-    uint8_t* hash_tags;    /**< Split tag table for fast match rejection (8-bit tags). */
-    uint16_t* chain_table; /**< Chain table for collision resolution. */
-    void* memory_block;    /**< Single allocation block owner. */
-    uint32_t epoch;        /**< Current epoch for lazy hash table invalidation. */
-    uint32_t long_valid;   /**< chain_table holds the long-hash table of the dual-hash parse. */
+    uint32_t* hash_table;      /**< Hash table for LZ77 match positions (epoch|pos). */
+    uint8_t* hash_tags;        /**< Split tag table for fast match rejection (8-bit tags). */
+    uint16_t* chain_table;     /**< Chain table for collision resolution. */
+    void* memory_block;        /**< Single allocation block owner. */
+    uint32_t epoch;            /**< Current epoch for lazy hash table invalidation. */
+    zxc_lz_tables_t lz_tables; /**< What the last parse left in the two tables. */
 
     // Warm zone: sequential access per sequence.
     uint32_t* buf_sequences; /**< Buffer for sequence records (packed: LL(8)|ML(8)|Offset(16)). */
@@ -2112,6 +2149,7 @@ typedef struct {
     int compression_level;             /**< Compression level. */
     uint8_t split_budget_pct;          /**< ZXC_C_FAVOR_DECODE_SPEED: growth budget in
                                             percent, 0 = off. */
+    uint8_t encode_speed;              /**< ZXC_C_FAVOR_ENCODE_SPEED: 1 = on. */
     size_t dict_size;                  /**< Dictionary prefill size (0 = no dictionary). */
     uint8_t* dict_buffer;              /**< [dict | data] concat scratch carved from memory_block
                                             when dict_size > 0 (NULL otherwise). */
