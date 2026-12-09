@@ -1980,18 +1980,10 @@ static ZXC_ALWAYS_INLINE int zxc_dist_ok(const uint32_t cur, const uint32_t idx,
  * it: the offset of the last match, the 8 bytes at ip + 1, and the 8 bytes that
  * straddle the match end.
  *
- * @param[in,out] ctx            Compression context: hash and chain tables, buffers.
- * @param[in]     src            Input, prefixed by the dictionary content when one is active.
- * @param[in]     src_sz         Size of @p src, that prefix included.
- * @param[in]     epoch_mark     Current epoch, shifted into the slot's epoch bits.
- * @param[in]     min_offset     Shortest match distance the parser may emit.
- * @param[in]     lazy_len       A match shorter than this is challenged at ip + 1; 0: never.
- * @param[in]     end_len        A match shorter than this is challenged from its end; 0: never.
- * @param[out]    seq_c_out      Number of emitted sequences.
- * @param[out]    lit_c_out      Number of literal bytes staged.
- * @param[out]    extras_sz_out  Bytes written to the extras stream.
- * @param[out]    max_offset_out Widest biased offset emitted.
- * @return @ref ZXC_OK, or @ref ZXC_ERROR_OVERFLOW; the outputs are set on success only.
+ * @param[in] lazy_len A match shorter than this is challenged at ip + 1; 0: never.
+ * @param[in] end_len  A match shorter than this is challenged from its end; 0: never.
+ *
+ * Other parameters and return value: see zxc_lz77_lazy_parse_spl_impl().
  */
 static ZXC_ALWAYS_INLINE int zxc_lz77_dual_parse_spl_impl(
     zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src, const size_t src_sz,
@@ -2500,8 +2492,9 @@ typedef int (*zxc_spl_parser_t)(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRIC
  * zxc_lz77_lazy_parse_spl_impl(), with the search depth, lazy attempts and hash
  * step taken from zxc_get_lz77_params(), except for the blocks under the
  * distance floor: level 3 gives them to zxc_lz77_dual_parse_spl(), levels 4 and
- * 5 to zxc_lz77_row_parse_spl_impl() unless they are short. Any prefix of the
- * staged sequences is itself a valid sequence list.
+ * 5 to zxc_lz77_row_parse_spl_impl() unless they are short; level 5 gives it the
+ * short-distance blocks too. Any prefix of the staged sequences is itself a
+ * valid sequence list.
  *
  * @param[in,out] ctx            Compression context: hash and chain tables, buffers, level.
  * @param[in]     src            Input, prefixed by the dictionary content when one is active.
@@ -2524,8 +2517,9 @@ static int zxc_spl_parse(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src, 
         lzp.min_offset = 1;
 
     // A block under the floor leaves the chain: two hash tables at level 3, rows
-    // at levels 4 and 5. A short-distance block needs its depth, and a
-    // dictionary seeds it. Level 6+: price-based optimal parser.
+    // at levels 4 and 5. Level 5 takes the rows on a short-distance block too,
+    // which levels 3 and 4 leave to the chain. A dictionary seeds the chain.
+    // Level 6+: price-based optimal parser.
     const int nochain = lzp.min_offset > 1 && dict_sz == 0;
     const int fast = ctx->encode_speed;
     const zxc_row_params_t rp = zxc_get_row_params(level, fast);
@@ -2535,7 +2529,8 @@ static int zxc_spl_parse(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src, 
         tables = ZXC_LZ_TABLES_DUAL;
         parse = fast ? zxc_lz77_dual_parse_spl_fast : zxc_lz77_dual_parse_spl;
         lzp.split_max = ZXC_LZ_DUAL_SPLIT_MAX;
-    } else if (nochain && level <= ZXC_LEVEL_COMPACT && src_sz >= rp.min_block) {
+    } else if ((nochain || (level == ZXC_LEVEL_COMPACT && dict_sz == 0)) &&
+               level <= ZXC_LEVEL_COMPACT && src_sz >= ZXC_LZ_ROW_MIN_BLOCK) {
         tables = ZXC_LZ_TABLES_ROW;
         if (level == ZXC_LEVEL_BALANCED)
             parse = fast ? zxc_lz77_row_parse_spl_l4_fast : zxc_lz77_row_parse_spl_l4;
