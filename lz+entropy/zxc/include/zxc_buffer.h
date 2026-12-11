@@ -433,7 +433,8 @@ ZXC_EXPORT int64_t zxc_compress_block(zxc_cctx* cctx, const void* src, size_t sr
  * Same format as zxc_compress_block(); decode with zxc_decompress_block(),
  * @p *src_size being the decompressed size. A call costs about one
  * zxc_compress_block() of 3x @p dst_capacity of input (2x at levels 1-2, plus
- * a level-5 pre-pass at levels 6-7), a few more on highly compressible data.
+ * a level-5 pre-pass at levels 6-7), a few more on highly compressible data,
+ * each window at most 8x the one before.
  * The output depends only on the arguments and the context's parameters.
  *
  * A RAW block is written unless a compressed one holds more input, or as much
@@ -535,8 +536,8 @@ ZXC_EXPORT int64_t zxc_decompress_block_safe(zxc_dctx* dctx, const void* src, co
  * Counts the working buffers, hash tables and padding. Level >= 6 adds the
  * optimal-parser scratch (~8.125 x the block size). A dictionary carves the
  * buffers for [dict | block] and adds its copy and the seeded-table snapshot
- * (~160 KB + 3 x @p dict_size). Replacing a dictionary briefly holds two
- * copies, not counted.
+ * (~160 KB + 3 x @p dict_size, plus up to 256 KB + 4 x @p dict_size at
+ * level >= 6). Replacing a dictionary briefly holds two copies, not counted.
  *
  * @param[in] src_size  Block size: @ref ZXC_C_BLOCK_SIZE for zxc_compress_cctx();
  *                      the larger of it and the largest input for
