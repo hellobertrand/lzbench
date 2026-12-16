@@ -119,7 +119,7 @@ sources, the Notes column says so.
 | [zmash 0.0.3](https://github.com/ptweezy/zmash) | 2026-12-28 | DEFLATE in Rust. Requires the Rust toolchain 1.100+ (skipped for 32-bit, cross-compiled and Windows builds). Built through a small C ABI of lzbench's own, `zmash-ffi`; manifest trimmed in lzbench |
 | [zpaq 7.15](https://github.com/zpaq/zpaq) | 2016-08-17 | Slower on non-x86 — built with `-DNOJIT` (x86-only JIT, portable interpreter elsewhere) |
 | [zstd 1.6.0](https://github.com/meta/zstd) | 2026-11-23 | |
-| [zxc 1.1.0](https://github.com/hellobertrand/zxc) | 2026-12-15 | |
+| [zxc 1.2.0](https://github.com/hellobertrand/zxc) | 2027-01-10 | |
 
 **Warning**: The compressors listed below have security issues and/or are no longer maintained.
 
